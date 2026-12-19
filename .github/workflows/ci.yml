@@ -47,3 +47,56 @@ jobs:
         run: docker build -f HospitalDashboard.Worker/Dockerfile -t hospital-worker .
       - name: Build UI image
         run: docker build -t hospital-ui hospital-dashboard-ui
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: backend
+    env:
+      ConnectionStrings__DefaultConnection: Server=localhost,1433;Database=HospitalDashboard;User Id=sa;Password=Ci_Passw0rd_123;TrustServerCertificate=True
+      Kafka__BootstrapServers: localhost:9092
+      Jwt__Key: ci-only-jwt-signing-key-at-least-32-chars-long
+      Jwt__Issuer: hospital-ci
+      Jwt__Audience: hospital-ci
+      Seed__Password: Ci_Passw0rd_123!
+      Database__MigrateOnStartup: "true"
+      ASPNETCORE_URLS: http://localhost:5181
+      E2E_PASSWORD: Ci_Passw0rd_123!
+    services:
+      sql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Ci_Passw0rd_123
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Ci_Passw0rd_123 -Q 'SELECT 1'"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - name: Start Kafka and create topics
+        run: |
+          docker run -d --name kafka -p 9092:9092 apache/kafka:3.9.0
+          for i in $(seq 1 30); do
+            docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list && break
+            sleep 2
+          done
+          for t in bed-events bed-events.processed bed-events.dlq; do
+            docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic $t
+          done
+      - name: Build API and worker
+        run: dotnet build HospitalDashboard.Worker/HospitalDashboard.Worker.csproj -c Release
+      - name: Start API and worker
+        run: |
+          nohup dotnet run --no-build -c Release --project HospitalDashboard.Api > api.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://localhost:5181/ && break; sleep 2; done
+          nohup dotnet run --no-build -c Release --project HospitalDashboard.Worker > worker.log 2>&1 &
+          sleep 15
+      - name: Run end-to-end tests
+        run: dotnet test HospitalDashboard.E2E.Tests -c Release
+      - name: Show service logs on failure
+        if: failure()
+        run: tail -n 100 api.log worker.log

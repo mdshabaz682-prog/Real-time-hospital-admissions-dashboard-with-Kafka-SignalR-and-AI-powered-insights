@@ -81,6 +81,7 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<HospitalDashboardContext>();
+    if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup")) db.Database.Migrate();
     DataSeeder.SeedData(db, app.Configuration);
 }
 
