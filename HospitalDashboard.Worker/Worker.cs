@@ -46,18 +46,24 @@ public class Worker(IServiceScopeFactory scopes, IConfiguration config, ILogger<
             ConsumeResult<string, string>? msg;
             try { msg = consumer.Consume(ct); }
             catch (OperationCanceledException) { break; }
+            catch (ConsumeException ex)
+            {
+                log.LogError(ex, "Kafka consume error: {Reason}", ex.Error.Reason);
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
             if (msg is null) continue;
 
-            try
+            using var logScope = log.BeginScope(new Dictionary<string, object>
             {
-                await Dispatch(msg.Message.Value, producer, ct);
-            }
-            catch (Exception ex)
-            {
-                log.LogError(ex, "Event failed, sending to bed-events.dlq");
-                await producer.ProduceAsync("bed-events.dlq",
-                    new Message<string, string> { Key = msg.Message.Key, Value = msg.Message.Value }, ct);
-            }
+                ["Topic"] = msg.Topic,
+                ["Partition"] = msg.Partition.Value,
+                ["Offset"] = msg.Offset.Value
+            });
+
+            try { await ProcessWithRetry(msg, producer, ct); }
+            catch (OperationCanceledException) { break; }
 
             consumer.Commit(msg);
         }
@@ -65,11 +71,67 @@ public class Worker(IServiceScopeFactory scopes, IConfiguration config, ILogger<
         consumer.Close();
     }
 
+    // Business-rule failures and bad payloads go straight to the DLQ.
+    // Anything else (database or network trouble) is retried a few times first.
+    private async Task ProcessWithRetry(ConsumeResult<string, string> msg,
+        IProducer<string, string> producer, CancellationToken ct)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await Dispatch(msg.Message.Value, producer, ct);
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when ((ex is InvalidOperationException || ex is JsonException) || attempt >= maxAttempts)
+            {
+                log.LogError(ex, "Event rejected after {Attempt} attempt(s), sending to bed-events.dlq", attempt);
+                await SendToDlq(msg, ex, producer, ct);
+                return;
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning(ex, "Event failed on attempt {Attempt}/{Max}, retrying", attempt, maxAttempts);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
+            }
+        }
+    }
+
+    private async Task SendToDlq(ConsumeResult<string, string> msg, Exception ex,
+        IProducer<string, string> producer, CancellationToken ct)
+    {
+        var headers = new Headers
+        {
+            { "error", System.Text.Encoding.UTF8.GetBytes(ex.Message) },
+            { "error-type", System.Text.Encoding.UTF8.GetBytes(ex.GetType().Name) },
+            { "source-topic", System.Text.Encoding.UTF8.GetBytes(msg.Topic) },
+            { "source-offset", System.Text.Encoding.UTF8.GetBytes(msg.Offset.Value.ToString()) },
+            { "failed-at", System.Text.Encoding.UTF8.GetBytes(DateTime.UtcNow.ToString("O")) }
+        };
+
+        try
+        {
+            await producer.ProduceAsync("bed-events.dlq",
+                new Message<string, string> { Key = msg.Message.Key, Value = msg.Message.Value, Headers = headers }, ct);
+        }
+        catch (Exception dlqEx) when (dlqEx is not OperationCanceledException)
+        {
+            log.LogCritical(dlqEx, "Could not write failed event to bed-events.dlq; event is lost: {Value}", msg.Message.Value);
+        }
+    }
+
     private async Task Dispatch(string json, IProducer<string, string> producer, CancellationToken ct)
     {
         string type;
         using (var doc = JsonDocument.Parse(json))
             type = doc.RootElement.GetProperty("Type").GetString() ?? "";
+
+        log.LogInformation("Received {Type} event", type);
 
         switch (type)
         {
