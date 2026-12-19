@@ -15,6 +15,9 @@ public record BedCleaned(Guid EventId, string Type, Guid BedId, Guid StaffId, Da
 public record BedStatusChanged(Guid EventId, string Type, Guid BedId, string Status,
     Guid AdmissionId, DateTime OccurredAt);
 
+public record OperationFailed(Guid EventId, string Type, string Operation, Guid AdmissionId,
+    string Reason, DateTime OccurredAt);
+
 public class Worker(IServiceScopeFactory scopes, IConfiguration config, ILogger<Worker> log) : BackgroundService
 {
     protected override Task ExecuteAsync(CancellationToken ct) => Task.Run(() => Run(ct), ct);
@@ -92,6 +95,7 @@ public class Worker(IServiceScopeFactory scopes, IConfiguration config, ILogger<
             {
                 log.LogError(ex, "Event rejected after {Attempt} attempt(s), sending to bed-events.dlq", attempt);
                 await SendToDlq(msg, ex, producer, ct);
+                await PublishFailure(msg, ex, producer, ct);
                 return;
             }
             catch (Exception ex)
@@ -122,6 +126,33 @@ public class Worker(IServiceScopeFactory scopes, IConfiguration config, ILogger<
         catch (Exception dlqEx) when (dlqEx is not OperationCanceledException)
         {
             log.LogCritical(dlqEx, "Could not write failed event to bed-events.dlq; event is lost: {Value}", msg.Message.Value);
+        }
+    }
+
+    // Tells the dashboard that a request was rejected, so the nurse sees why.
+    private async Task PublishFailure(ConsumeResult<string, string> msg, Exception ex,
+        IProducer<string, string> producer, CancellationToken ct)
+    {
+        try
+        {
+            var operation = "event";
+            var admissionId = Guid.Empty;
+            using (var doc = JsonDocument.Parse(msg.Message.Value))
+            {
+                if (doc.RootElement.TryGetProperty("Type", out var t)) operation = t.GetString() ?? operation;
+                if (doc.RootElement.TryGetProperty("AdmissionId", out var a) && a.TryGetGuid(out var g)) admissionId = g;
+            }
+
+            var reason = ex is InvalidOperationException
+                ? ex.Message
+                : "The system could not process this request. It has been logged for review.";
+            var failed = new OperationFailed(Guid.NewGuid(), "OperationFailed", operation, admissionId, reason, DateTime.UtcNow);
+            await producer.ProduceAsync("bed-events.processed",
+                new Message<string, string> { Key = msg.Message.Key, Value = JsonSerializer.Serialize(failed) }, ct);
+        }
+        catch (Exception pubEx) when (pubEx is not OperationCanceledException)
+        {
+            log.LogError(pubEx, "Could not publish failure notice");
         }
     }
 

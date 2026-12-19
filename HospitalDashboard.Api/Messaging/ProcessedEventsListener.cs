@@ -27,7 +27,8 @@ public class ProcessedEventsListener(IHubContext<AdmissionsHub> hub, IConfigurat
             {
                 var msg = consumer.Consume(ct);
                 if (msg is null) continue;
-                await hub.Clients.All.SendAsync("BedStatusChanged", msg.Message.Value, ct);
+                var failed = msg.Message.Value.Contains("\"OperationFailed\"");
+                await hub.Clients.All.SendAsync(failed ? "OperationFailed" : "BedStatusChanged", msg.Message.Value, ct);
                 await hub.Clients.All.SendAsync("DataChanged", "admissions", ct);
             }
             catch (OperationCanceledException) { break; }

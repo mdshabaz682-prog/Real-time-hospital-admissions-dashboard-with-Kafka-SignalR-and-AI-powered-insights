@@ -30,6 +30,12 @@ imports: [AskAi, AdmitForm],
     </div>
 
     @if (error()) { <p class="error">{{ error() }}</p> }
+    @if (failure()) {
+      <div role="alert" style="background:#fdecea;color:#611a15;border:1px solid #f5c2c0;padding:10px 14px;border-radius:6px;margin:12px 0;display:flex;justify-content:space-between;align-items:center">
+        <span>{{ failure() }}</span>
+        <button type="button" (click)="failure.set(null)">Dismiss</button>
+      </div>
+    }
     <app-admit-form />
     <app-ask-ai />
     <h2>Admissions</h2>
@@ -116,6 +122,7 @@ export class Dashboard implements OnInit, OnDestroy {
   admissions = signal<Row[]>([]);
   error = signal('');
   connected = signal(false);
+  failure = signal<string | null>(null);
   private hub?: signalR.HubConnection;
 
   constructor(private http: HttpClient, public auth: AuthService, private router: Router) {}
@@ -129,6 +136,14 @@ export class Dashboard implements OnInit, OnDestroy {
       .build();
 
     this.hub.on('DataChanged', () => this.refresh());
+    this.hub.on('OperationFailed', (json: string) => {
+      try {
+        const f = JSON.parse(json);
+        const names: Record<string, string> = { AdmissionCreated: 'Admission', PatientDischarged: 'Discharge', BedCleaned: 'Mark clean' };
+        const op = f.Operation ?? f.operation;
+        this.failure.set((names[op] ?? 'Request') + ' failed: ' + (f.Reason ?? f.reason));
+      } catch { this.failure.set('A request failed. Please try again.'); }
+    });
     this.hub.onreconnected(() => { this.connected.set(true); this.refresh(); });
     this.hub.onclose(() => this.connected.set(false));
     this.hub.start()
